@@ -66,7 +66,9 @@ export const createNotificationTriggerRuntime = (deps) => {
   };
 
   const setCachedSessionParentId = (sessionId, parentID) => {
-    if (!parentID) return;
+    // parentID may be null (root sessions) — still worth caching to avoid repeated HTTP calls.
+    // getCachedSessionParentId returns undefined for cache-miss and null for cached-as-root,
+    // preserving the distinction via Map semantics (missing key = undefined, null entry = null).
     sessionParentIdCache.set(sessionId, { parentID: parentID ?? null, at: Date.now() });
   };
 
@@ -93,7 +95,7 @@ export const createNotificationTriggerRuntime = (deps) => {
     if (cached !== undefined) return cached;
 
     try {
-      const response = await fetch(buildOpenCodeUrl('/session', ''), {
+      const response = await fetch(buildOpenCodeUrl('/session', sessionId), {
         method: 'GET',
         headers: {
           Accept: 'application/json',
@@ -105,19 +107,11 @@ export const createNotificationTriggerRuntime = (deps) => {
         return undefined;
       }
       const data = await response.json().catch(() => null);
-      const sessions = Array.isArray(data)
-        ? data
-        : Array.isArray(data?.items)
-          ? data.items
-          : Array.isArray(data?.data)
-            ? data.data
-            : null;
-      if (!sessions) {
+      if (!data || typeof data !== 'object') {
         return undefined;
       }
 
-      const match = sessions.find((session) => session && typeof session === 'object' && session.id === sessionId);
-      const parentID = match?.parentID ?? null;
+      const parentID = data.parentID ?? null;
       setCachedSessionParentId(sessionId, parentID);
       return parentID;
     } catch {
@@ -212,18 +206,18 @@ export const createNotificationTriggerRuntime = (deps) => {
       if (info?.role === 'assistant' && info?.finish === 'stop' && sessionId) {
         const settings = await readSettingsFromDisk();
 
-        if (settings.notifyOnSubtasks === false) {
-          const parentIDFromPayload = getParentIdFromPayload(payload);
-          const parentID = parentIDFromPayload
-            ? parentIDFromPayload
-            : await fetchSessionParentId(sessionId);
+        const parentIDFromPayload = getParentIdFromPayload(payload);
+        const parentID = parentIDFromPayload
+          ? parentIDFromPayload
+          : await fetchSessionParentId(sessionId);
 
-          if (parentID) {
-            return;
-          }
+        if (settings.notifyOnSubtasks === false && parentID) {
+          return;
         }
 
-        if (settings.notifyOnCompletion === false) {
+        // notifyOnCompletion only suppresses root-session completions.
+        // Subtask completions are controlled by notifyOnSubtasks instead.
+        if (settings.notifyOnCompletion === false && !parentID) {
           return;
         }
 
@@ -243,8 +237,7 @@ export const createNotificationTriggerRuntime = (deps) => {
 
         try {
           const templates = settings.notificationTemplates || {};
-          const isSubtask = await fetchSessionParentId(sessionId);
-          const completionTemplate = isSubtask && settings.notifyOnSubtasks !== false
+          const completionTemplate = parentID && settings.notifyOnSubtasks !== false
             ? (templates.subtask || templates.completion || { title: '{agent_name} is ready', message: '{model_name} completed the task' })
             : (templates.completion || { title: '{agent_name} is ready', message: '{model_name} completed the task' });
 
